@@ -57,8 +57,15 @@ def spread_of(values):
     return {"median": float(np.median(values)), **{f"p{q}": float(np.percentile(values, q)) for q in (90, 95)}}
 
 
-def compare(made, right):
-    """made and right: [[start, end, pitch], ...], in seconds of the recording. Pitches count in any octave."""
+def compare(made, right, onset=ONSET):
+    """made and right: [[start, end, pitch], ...], in seconds of the recording. Pitches count in any octave.
+
+    onset: seconds a note may be early or late. A singer is often freer than the default with a written melody.
+    """
+
+    def on_time(m, r):
+        return abs(m[0] - r[0]) <= onset
+
     good = pair_up(made, right, lambda m, r: on_time(m, r) and same_pitch(m, r))
     whole = pair_up(made, right, lambda m, r: on_time(m, r) and same_pitch(m, r) and ends_together(m, r))
     near = pair_up(made, right, lambda m, r: abs(m[0] - r[0]) <= 0.5 and same_pitch(m, r))
@@ -95,6 +102,57 @@ def compare(made, right):
     out["lost_sections"] = 100 * len(lost) / max(1, len(sections))
     out["worst_section"] = min(sections, key=lambda s: s["f1"], default=None)
     return out
+
+
+KINDS = ("correct", "long", "short", "wrong pitch", "early", "late", "fragment", "extra")  # of the made notes
+LOST = ("fused", "missing")  # right notes without a made one
+
+
+def overlap(a, b):
+    return max(0.0, min(a[1], b[1]) - max(a[0], b[0]))
+
+
+def classify(made, right):
+    """What happened to each note: (kind of each made note, kind of each right note).
+
+    A right note takes the kind of the made note paired with it. Notes are paired one to one: first those that start
+    together with the same pitch, then those that only start together, then the same pitch at another time.
+    """
+    of_made, of_right = [None] * len(made), [None] * len(right)
+
+    def pair(fits, kind):
+        free = [i for i, k in enumerate(of_made) if k is None], [j for j, k in enumerate(of_right) if k is None]
+        for i, j in pair_up([made[i] for i in free[0]], [right[j] for j in free[1]], fits):
+            i, j = free[0][i], free[1][j]
+            of_made[i] = of_right[j] = kind(made[i], right[j])
+
+    def length(m, r):
+        slack = max(0.15, (r[1] - r[0]) / 3)
+        return "long" if m[1] - r[1] > slack else "short" if r[1] - m[1] > slack else "correct"
+
+    pair(lambda m, r: on_time(m, r) and same_pitch(m, r), length)
+    pair(on_time, lambda m, r: "wrong pitch")
+    pair(lambda m, r: abs(m[0] - r[0]) <= 0.4 and same_pitch(m, r), lambda m, r: "early" if m[0] < r[0] else "late")
+    for j, r in enumerate(right):
+        if of_right[j] is None:
+            held = any(same_pitch(m, r) and overlap(m, r) > 0.5 * (r[1] - r[0]) for m in made)
+            of_right[j] = "fused" if held else "missing"
+    for i, m in enumerate(made):
+        if of_made[i] is None:
+            inside = any(same_pitch(m, r) and overlap(m, r) > 0.5 * (m[1] - m[0]) for r in right)
+            of_made[i] = "fragment" if inside else "extra"
+    return of_made, of_right
+
+
+def doubled(made, right):
+    """How many times two made notes in a row fall on the same right note: a held note that was struck twice."""
+
+    def under(m):
+        most, j = max(((overlap(m, r), j) for j, r in enumerate(right)), default=(0, None))
+        return j if most > 0.03 else None
+
+    where = [under(m) for m in made]
+    return sum(a is not None and a == b and n[0] - m[1] <= 0.12 for a, b, m, n in zip(where, where[1:], made, made[1:]))
 
 
 def squeezed_lines(syllables):

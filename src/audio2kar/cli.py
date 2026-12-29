@@ -19,9 +19,15 @@ def build_parser():
     c = commands.add_parser("convert", help="make a .kar from one or more recordings")
     c.add_argument("audio", nargs="+", help="recordings (WAV, FLAC, MP3, OGG) or folders")
     c.add_argument("--lyrics", help="text file with the lyrics; by default, a .txt with the same name as the recording")
-    c.add_argument(
+    source = c.add_mutually_exclusive_group()
+    source.add_argument(
         "--melody",
         help='ready-made .kar of the same song, to use its melody; by default, "NAME (melody).kar", if there is one',
+    )
+    source.add_argument(
+        "--guide",
+        choices=["auto"],
+        help='auto: make the guide only from the voice and the lyrics, even if there is a "NAME (melody).kar"',
     )
     c.add_argument("--title")
     c.add_argument("--artist")

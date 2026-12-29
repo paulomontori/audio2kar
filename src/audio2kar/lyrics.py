@@ -89,21 +89,59 @@ def alike(a, b):
     return a == b or difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= ALIKE
 
 
+def match_in_order(a, b):
+    """[(index in a, index in b)] of the words that go together, for the whole song at once.
+
+    difflib takes the longest equal stretch first. In a song with repeated verses that can be another repetition, and
+    everything between them is lost. Here the total counts, with a bonus for words in a row.
+    """
+    known = {}
+
+    def similar(x, y):
+        if (x, y) not in known:
+            known[x, y] = 1.0 if x == y else 0.6 if alike(x, y) else None
+        return known[x, y]
+
+    best = [[0.0] * (len(b) + 1) for _ in range(len(a) + 1)]
+    run = [[False] * (len(b) + 1) for _ in range(len(a) + 1)]  # the best way ends in a pair
+    for i, x in enumerate(a, 1):
+        for j, y in enumerate(b, 1):
+            best[i][j] = max(best[i - 1][j], best[i][j - 1])
+            like = similar(x, y)
+            if like:
+                total = best[i - 1][j - 1] + like + (0.3 if run[i - 1][j - 1] else 0.0)
+                if total >= best[i][j]:
+                    best[i][j], run[i][j] = total, True
+    pairs, i, j = [], len(a), len(b)
+    while i and j:
+        if run[i][j]:
+            i, j = i - 1, j - 1
+            pairs.append((i, j))
+        elif best[i][j] == best[i - 1][j]:
+            i -= 1
+        else:
+            j -= 1
+    return pairs[::-1]
+
+
 def fit(lyrics, heard):
     """Gives the lyrics the times of the words heard; whatever did not match is shared among its neighbours.
 
     Returns the share of words that were really heard. Only those keep "heard", the time that can be trusted: where
     Whisper heard other words, even if as many, the times are just a guess.
     """
-    a, b = [plain(w["text"]) for w in lyrics], [plain(w["text"]) for w in heard]
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
-            for i, j in zip(range(i1, i2), range(j1, j2)):
-                lyrics[i]["start"], lyrics[i]["end"] = heard[j]["start"], heard[j]["end"]
-                if alike(a[i], b[j]):
-                    lyrics[i]["heard"] = heard[j]["start"]
-        elif op == "replace":
+    pairs = match_in_order([plain(w["text"]) for w in lyrics], [plain(w["text"]) for w in heard])
+    i1 = j1 = 0
+    for i2, j2 in [*pairs, (len(lyrics), len(heard))]:
+        if i2 - i1 == j2 - j1:  # as many other words
+            for w, h in zip(lyrics[i1:i2], heard[j1:j2]):
+                w["start"], w["end"] = h["start"], h["end"]
+        elif i2 > i1 and j2 > j1:
             spread(lyrics[i1:i2], heard[j1]["start"], heard[j2 - 1]["end"])
+        if i2 < len(lyrics):
+            lyrics[i2]["start"], lyrics[i2]["end"] = heard[j2]["start"], heard[j2]["end"]
+            lyrics[i2]["heard"] = heard[j2]["start"]
+        i1, j1 = i2 + 1, j2 + 1
     matched = sum("heard" in w for w in lyrics)
     i = 0
     while i < len(lyrics):
@@ -197,6 +235,12 @@ def sung_length(line):
     return last - line[0]["start"], sum(len(plain(w["text"])) for w in line)
 
 
+def how_sure(line):
+    """Confidence of the aligner in a line, from 0 to 1, or None if it was not used."""
+    known = [w["confidence"] for w in line if "confidence" in w]
+    return float(np.mean(known)) if known else None
+
+
 def usual_pace(lines):
     """Letters per second in the typical line of the song."""
     paces = [n / s for s, n in map(sung_length, lines) if n >= 8 and s > 0.3]
@@ -220,7 +264,8 @@ def judge_lines(lines, singing):
     for line, c in zip(lines, sure):
         r = set()
         heard = [abs(w["start"] - w["heard"]) for w in line if "heard" in w]
-        if len(heard) >= max(2, len(line) / 2) and np.median(heard) < CLOSE:  # two models agree: no doubt left
+        enough = len(heard) >= max(2, len(line) / 2)  # one or two words may belong to another repetition
+        if enough and np.median(heard) < CLOSE:  # two models agree: no doubt left
             reasons.append(r)
             continue
         seconds, letters = sung_length(line)
@@ -228,7 +273,7 @@ def judge_lines(lines, singing):
             r.add("unsure")
         if letters >= 8 and letters > RUSHED * pace * max(seconds, 0.05):
             r.add("rushed")
-        if c < CONFIDENT and len(heard) >= 2 and np.median(heard) > FAR:
+        if c < CONFIDENT and enough and np.median(heard) > FAR:
             r.add("far from what was heard")
         silent = [not singing[frame(w["start"]) : frame(w["start"] + 0.2) + 1].any() for w in line]
         if len(line) >= 3 and np.mean(silent) >= 0.4:

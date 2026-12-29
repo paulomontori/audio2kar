@@ -74,6 +74,7 @@ def make_syllables(words, language, midi, loudness):
                     "text": text,
                     "break": w["break"] if k == 0 else "",
                     "new_word": k == 0,
+                    "sure": w.get("sure"),
                     "start": float(cuts[k]),
                     "end": float(cuts[k + 1]),
                 }
@@ -96,15 +97,18 @@ def end_of_voice(start, end, loudness):
 
 
 def notes_of_syllables(syllables, midi, loudness, tracks=None):
-    """One note per syllable, or more if the voice settles on another pitch, and silence when the voice stops."""
+    """One note per syllable, or more if the voice settles on another pitch, and silence when the voice stops.
+
+    Each note knows its syllable and its place inside it: 0 is the first.
+    """
     notes, measured = [], 0
-    for s in syllables:
+    for index, s in enumerate(syllables):
         start, end = s["start"], end_of_voice(s["start"], s["end"], loudness)
         a = frame(start)
         stretch = midi[a : max(frame(end), a + 3)]
         good = np.where(np.isfinite(stretch))[0]
         if len(good) < 3:
-            notes.append({"start": start, "end": end, "pitch": None})
+            notes.append({"start": start, "end": end, "pitch": None, "syllable": index, "place": 0})
             continue
         measured += 1
         smooth = np.array([np.median(stretch[good[max(0, i - 6) : i + 7]]) for i in range(len(good))])
@@ -117,13 +121,13 @@ def notes_of_syllables(syllables, midi, loudness, tracks=None):
         steady = [g for g in groups if (good[g[1] - 1] - good[g[0]]) * HOP / SR >= 0.22]
         if not steady:  # the start of a syllable usually slides up to the note
             pitch = int(round(float(np.median(smooth[len(smooth) // 5 :]))))
-            notes.append({"start": start, "end": end, "pitch": pitch})
+            notes.append({"start": start, "end": end, "pitch": pitch, "syllable": index, "place": 0})
             continue
         for k, g in enumerate(steady):
             begins = start if k == 0 else (a + good[g[0]]) * HOP / SR
             if k:
                 notes[-1]["end"] = begins
-            notes.append({"start": begins, "end": end, "pitch": int(whole[g[0]])})
+            notes.append({"start": begins, "end": end, "pitch": int(whole[g[0]]), "syllable": index, "place": k})
     known = [n["pitch"] for n in notes if n["pitch"] is not None]
     if not known:
         raise UserError("Could not measure any note in the voice.")
@@ -140,6 +144,8 @@ def notes_of_syllables(syllables, midi, loudness, tracks=None):
         tune_to_scale(notes, midi)
     for n, following in zip(notes, notes[1:]):
         n["end"] = min(n["end"], max(following["start"], n["start"] + 0.05))
+    for n in notes:
+        n["sure"] = syllables[n["syllable"]].get("sure")
     return notes, measured / len(syllables)
 
 

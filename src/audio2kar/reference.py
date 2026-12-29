@@ -14,6 +14,7 @@ import numpy as np
 
 from audio2kar.common import HOP, SR, UserError, frame, log, plain
 from audio2kar.karfile import read_beats, read_kar
+from audio2kar.voice import Voice
 
 STEP = 0.25  # beats between two shifts to try
 AROUND = 1.0  # beats to try on each side of every estimate
@@ -122,39 +123,7 @@ def match_words(ours, theirs):
     return pairs
 
 
-# ---------------------------------------------------------------- the voice
-class Voice:
-    def __init__(self, midi, loudness):
-        self.midi, self.n = midi, len(midi)
-        self.singing = np.isfinite(midi) & (loudness > 0.2 * np.percentile(loudness, 90))
-        rise = np.maximum(np.diff(loudness, prepend=loudness[:1]), 0)
-        rise = rise / (np.percentile(rise, 99) + 1e-9)
-        # seconds from each frame to the closest attack
-        attacks = np.flatnonzero(rise > 0.35)
-        self.to_attack = np.full(self.n, 9.0)
-        if len(attacks):
-            i = np.clip(np.searchsorted(attacks, np.arange(self.n)), 1, len(attacks) - 1) if len(attacks) > 1 else 0
-            gap = np.abs(attacks[i] - np.arange(self.n))
-            if len(attacks) > 1:
-                gap = np.minimum(gap, np.abs(attacks[i - 1] - np.arange(self.n)))
-            self.to_attack = gap * HOP / SR
-
-    def pitch(self, start, end):
-        """(pitch, how sure) in a stretch, without its beginning, which usually slides up to the note."""
-        a = max(0, frame(start + 0.15 * (end - start)))
-        x = self.midi[a : max(frame(end), a + 3)]
-        good = x[np.isfinite(x)]
-        if len(good) < 3:
-            return None, 0.0
-        middle = float(np.median(good))
-        return middle, len(good) / len(x) * float(np.mean(np.abs(good - middle) < 0.7))
-
-    def sings(self, start, end):
-        a = max(0, frame(start))
-        x = self.singing[a : max(frame(end), a + 1)]
-        return float(x.mean()) if len(x) else 0.0
-
-
+# ---------------------------------------------------------------- pitch
 def off_key(a, b):
     """Semitones between two pitches, in any octave."""
     return abs((a - b + 6) % 12 - 6)
