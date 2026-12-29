@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "audio2kar"
+version = "0.1.0"
+description = "Turns a song recording into a .kar karaoke file: guide melody, synced lyrics and backing track."
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.14"
+authors = [{ name = "Paulo Montori" }]
+keywords = ["karaoke", "kar", "midi", "music-transcription", "lyrics"]
+dependencies = [
+    "av<19",
+    "demucs>=4.1",
+    "dettato==2.0.1",
+    "faster-whisper>=1.2",
+    "filelock>=3.20",
+    "librosa>=0.11",
+    "mido>=1.3",
+    "numpy>=1.26",
+    "platformdirs>=4",
+    "pyphen>=0.17",
+    "soundfile>=0.13",
+    "torch>=2.8",
+    "torchaudio>=2.8",
+]
+
+[project.scripts]
+audio2kar = "audio2kar.cli:main"
+
+[project.urls]
+Repository = "https://github.com/paulomontori/audio2kar"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.12"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+# Intel Macs are left out: current versions of PyTorch no longer support them
+[tool.uv]
+environments = [
+    "sys_platform == 'win32'",
+    "sys_platform == 'linux'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
