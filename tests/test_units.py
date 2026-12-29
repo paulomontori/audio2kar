@@ -7,7 +7,7 @@ import sys
 import numpy as np
 import pytest
 
-from audio2kar import backing, devices, guide, lyrics
+from audio2kar import backing, devices, evaluate, guide, lyrics, metrics
 from audio2kar.common import HOP, SR, UserError, artist_and_title, collect_songs, frame, kar_name, plain
 
 
@@ -170,3 +170,67 @@ def test_a_failing_step_reports_it(tmp_path, monkeypatch):
 
 def test_frame():
     assert frame(HOP / SR * 10) == 10
+
+
+def test_repeated_verses_match_the_right_repetition():
+    """The longest equal stretch is between other repetitions: taking it first would lose everything around it."""
+    verse, chorus = "one two three four".split(), "la li lu le lo".split()
+    words = [*verse, *chorus, "five", "six", *chorus, "end"]
+    heard = [*verse, *chorus[:3], "xx", "yy", "five", "six", *chorus, "end"]
+    pairs = lyrics.match_in_order(words, heard)
+    assert [j for i, j in pairs if i < 4] == [0, 1, 2, 3]
+    assert dict(pairs)[9] == 9 and dict(pairs)[10] == 10
+    assert [dict(pairs)[i] for i in range(11, 17)] == list(range(11, 17))
+    assert all(a[0] < b[0] and a[1] < b[1] for a, b in zip(pairs, pairs[1:]))
+    assert lyrics.match_in_order([], heard) == [] and lyrics.match_in_order(words, []) == []
+
+
+def test_two_words_heard_far_away_do_not_condemn_a_line():
+    def line(heard):
+        words = "never let a single word go by without me".split()
+        out = [
+            {"text": w, "start": 10 + 0.4 * i, "end": 10.4 + 0.4 * i, "confidence": 0.3} for i, w in enumerate(words)
+        ]
+        for w in out[-heard:]:
+            w["heard"] = w["start"] + 40
+        return out
+
+    singing = np.ones(frame(30), dtype=bool)
+    far = "far from what was heard"
+    assert far not in lyrics.judge_lines([line(2)], singing)[0]
+    assert far in lyrics.judge_lines([line(6)], singing)[0]
+
+
+def test_each_kind_of_mistake_has_its_name():
+    right = [[0, 1, 60], [2, 3, 62], [4, 5, 64], [6, 7, 65], [8, 8.5, 67], [8.5, 9, 67], [12, 13, 60], [15, 16, 69]]
+    made = [
+        [0, 1, 60],
+        [2, 3.8, 62],
+        [4, 5, 63],
+        [6.2, 7, 65],
+        [8, 9, 67],
+        [10, 10.4, 61],
+        [12, 12.4, 60],
+        [12.4, 13, 60],
+    ]
+    of_made, of_right = metrics.classify(made, right)
+    assert of_made == ["correct", "long", "wrong pitch", "late", "long", "extra", "short", "fragment"]
+    assert of_right == ["correct", "long", "wrong pitch", "late", "long", "fused", "short", "missing"]
+
+
+def test_notes_of_rejected_lines_do_not_count():
+    lines = [
+        {"start": 1, "approved": True, "notes": [[1, 2, 60], [2, 3, 62]]},
+        {"start": 5, "approved": False, "notes": [[5, 6, 60]]},
+        {"start": 8, "approved": False, "notes": []},
+        {"start": 20, "approved": True, "notes": [[20, 21, 60]]},
+    ]
+    notes = [[t, t + 0.5, 60] for t in (0.6, 1, 2.9, 5.2, 9, 15, 19.8, 25)]
+    assert evaluate.counted(notes, {"lines": lines}) == [True, True, True, False, False, False, True, False]
+
+
+def test_doubled_notes_are_counted():
+    right = [[0, 1, 60], [2, 2.5, 62], [2.5, 3, 62]]
+    assert metrics.doubled([[0, 0.5, 60], [0.5, 1, 61], [2, 2.5, 62], [2.5, 3, 62]], right) == 1
+    assert metrics.doubled([[0, 1, 60], [2, 3, 62]], right) == 0
+    assert metrics.doubled([[8, 9, 60], [9, 10, 60]], right) == 0

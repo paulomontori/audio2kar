@@ -19,6 +19,16 @@ def build_parser():
     c = commands.add_parser("convert", help="make a .kar from one or more recordings")
     c.add_argument("audio", nargs="+", help="recordings (WAV, FLAC, MP3, OGG) or folders")
     c.add_argument("--lyrics", help="text file with the lyrics; by default, a .txt with the same name as the recording")
+    source = c.add_mutually_exclusive_group()
+    source.add_argument(
+        "--melody",
+        help='ready-made .kar of the same song, to use its melody; by default, "NAME (melody).kar", if there is one',
+    )
+    source.add_argument(
+        "--guide",
+        choices=["auto"],
+        help='auto: make the guide only from the voice and the lyrics, even if there is a "NAME (melody).kar"',
+    )
     c.add_argument("--title")
     c.add_argument("--artist")
     c.add_argument("--language", help="en, pt, es, it... (found automatically if not given)")
@@ -67,8 +77,8 @@ def run_convert(a):
     from audio2kar.convert import convert
 
     songs = collect_songs(a.audio)
-    if len(songs) > 1 and (a.lyrics or a.title or a.artist):
-        raise UserError("--lyrics, --title and --artist only work for one song at a time.")
+    if len(songs) > 1 and (a.lyrics or a.melody or a.title or a.artist):
+        raise UserError("--lyrics, --melody, --title and --artist only work for one song at a time.")
     return for_each(songs, lambda s: s.stem, lambda s: convert(s, a))
 
 
