@@ -3,12 +3,14 @@
 This file is run by path, sometimes with the Python of a separate GPU environment where audio2kar itself is not
 installed. So it must not import anything else from the package.
 
-Usage: python -P worker.py separate|instruments|align|realign AUDIO WORK_FOLDER MODE
+Usage: python -P worker.py separate|instruments|align|realign|rosvot AUDIO WORK_FOLDER MODE
        python -P worker.py probe MODE
 """
 
+import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -162,6 +164,47 @@ def realign(audio, folder, device):
     write_json(folder / "realigned.json", {"windows": windows, "times": times})
 
 
+def rosvot(audio, folder, device):
+    """Runs the official ROSVOT inference on this song's vocals, never on a reference melody."""
+    if device == "cpu":
+        raise RuntimeError(
+            "the official ROSVOT inference requires a CUDA/ROCm GPU; its published runner hardcodes cuda"
+        )
+    repo = Path(os.environ.get("AUDIO2KAR_ROSVOT", ""))
+    script = repo / "inference" / "rosvot.py"
+    if not script.exists():
+        raise RuntimeError("set AUDIO2KAR_ROSVOT to a ROSVOT checkout containing inference/rosvot.py")
+    python = os.environ.get("AUDIO2KAR_ROSVOT_PYTHON", sys.executable)
+    out = folder / "rosvot"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
+    subprocess.run(
+        [python, str(script), "-o", str(out), "-p", str(folder / "vocals.wav")],
+        cwd=repo,
+        env=env,
+        check=True,
+    )
+    result = out / "midi" / "output.mid"
+    if not result.exists():
+        raise RuntimeError("ROSVOT finished without producing midi/output.mid")
+
+    def fingerprint(path):
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    write_json(
+        folder / "rosvot.json",
+        {
+            "engine": "ROSVOT",
+            "audio_sha256": fingerprint(folder / "vocals.wav"),
+            "midi_sha256": fingerprint(result),
+        },
+    )
+
+
 def probe(mode):
     """Checks that the GPU gives the same results as the CPU, and faster."""
     import torch
@@ -226,7 +269,7 @@ def main(args):
     step, audio, folder, mode = args
     if mode == "cuda32":
         disable_half_precision()
-    steps = {"separate": separate, "instruments": instruments, "align": align, "realign": realign}
+    steps = {"separate": separate, "instruments": instruments, "align": align, "realign": realign, "rosvot": rosvot}
     steps[step](Path(audio), Path(folder), device_of(mode))
 
 

@@ -1,10 +1,12 @@
 """A whole song made of sine waves. The heavy models are not run: their results are put in the work folder."""
 
+import hashlib
 import json
 import shutil
 import subprocess
 import sys
 
+import mido
 import numpy as np
 import pytest
 import soundfile as sf
@@ -114,6 +116,42 @@ def beats(monkeypatch):
     monkeypatch.setattr("audio2kar.reference.find_beats", lambda *a: Beats(np.arange(0, 11, 0.5)))
 
 
+def automatic_notes(song, folder):
+    """A fake automatic transcriber output, deliberately different from the pyin guide."""
+    path = folder / "rosvot" / "midi" / "output.mid"
+    path.parent.mkdir(parents=True)
+    midi = mido.MidiFile(type=1, ticks_per_beat=480)
+    track = mido.MidiTrack()
+    midi.tracks.append(track)
+    track.append(mido.MetaMessage("track_name", name="Melody", time=0))
+    track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120), time=0))
+    events = []
+    for i, pitch in enumerate(MELODY):
+        a, b = round((i + 1) * 960), round((i + 1.65) * 960)
+        events.append((a, 2, mido.Message("note_on", note=pitch + 1, velocity=90)))
+        events.append((b, 1, mido.Message("note_off", note=pitch + 1, velocity=0)))
+    now = 0
+    for tick, _, message in sorted(events, key=lambda event: (event[0], event[1])):
+        track.append(message.copy(time=tick - now))
+        now = tick
+    midi.save(path)
+
+    def digest(p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    (folder / "rosvot.json").write_text(
+        json.dumps(
+            {
+                "engine": "ROSVOT",
+                "audio_sha256": digest(folder / "vocals.wav"),
+                "midi_sha256": digest(path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
 def ready_made(song):
     """A .kar whose melody is another one, with the name that audio2kar looks for."""
     assert run("convert", song, "--transpose", "3") == 0
@@ -211,6 +249,78 @@ def test_guide_file_explains_each_note(song):
     assert {"f0", "spread", "voiced", "loudness", "to_attack", "silence", "vibrato", "sure"} <= set(guide["notes"][0])
 
 
+def test_rosvot_backend_preserves_notes_provenance_and_baseline(song, monkeypatch, capsys):
+    baseline = song.parent / "baseline.kar"
+    assert run("convert", song, "--guide", "auto", "--output", baseline) == 0
+    before = baseline.read_bytes()
+
+    def fake_rosvot(step, audio, folder):
+        assert step == "rosvot" and audio == song
+        automatic_notes(song, folder)
+        return True
+
+    monkeypatch.setattr("audio2kar.convert.run_step", fake_rosvot)
+    candidate = song.parent / "candidate.kar"
+    arguments = ("convert", song, "--guide", "auto", "--note-backend", "rosvot")
+    assert run(*arguments, "--output", candidate) == 0
+    tracks, _ = read_kar(candidate)
+    notes = next(t["notes"] for t in tracks if t["name"] == "Melody")
+    assert [n[2] for n in notes] == [p + 1 for p in MELODY]
+    assert [n[1] - n[0] for n in notes] == pytest.approx([0.65] * 8, abs=0.002)
+    assert baseline.read_bytes() == before
+    saved = guide_of(song)
+    assert saved["backend"] == "rosvot" and saved["melody"] is None
+    assert saved["source"]["engine"] == "ROSVOT"
+    assert len(saved["source"]["audio_sha256"]) == len(saved["source"]["midi_sha256"]) == 64
+    assert saved["before"] == saved["notes"] and saved["changes"] == {}
+    cached = song.parent / "cached.kar"
+
+    def unexpected_step(*args):
+        raise AssertionError("valid ROSVOT provenance should reuse the cache")
+
+    monkeypatch.setattr("audio2kar.convert.run_step", unexpected_step)
+    assert run(*arguments, "--output", cached) == 0
+    assert "requires --guide auto" in run("convert", song, "--note-backend", "rosvot")
+    assert run(*arguments, "--output", candidate) == 1
+    assert "already exists" in capsys.readouterr().out
+
+
+def test_blind_listening_uses_the_same_excerpt_and_exposes_coverage(song, tmp_path):
+    kar = song.parent / "Someone - Sine Song.kar"
+    assert run("convert", song, "--guide", "auto") == 0
+    write_answers(tmp_path / "answers", song.stem, (True, False))
+    second = tmp_path / "second"
+    second.mkdir()
+    shutil.copy(song, second / song.name)
+    shutil.copy(kar, second / kar.name)
+    shutil.copytree(tmp_path / "audio2kar-work", second / "audio2kar-work")
+    out = tmp_path / "blind"
+    evaluate.main(
+        [
+            "listen",
+            str(tmp_path / "answers"),
+            str(tmp_path),
+            str(second),
+            "--out",
+            str(out),
+            "--seconds",
+            "4",
+            "--clips",
+            "1",
+        ]
+    )
+    ratings = json.loads((out / "ratings.json").read_text(encoding="utf-8"))
+    key = json.loads((out / "answer-key.json").read_text(encoding="utf-8"))
+    assert len(ratings["clips"]) == 1 and ratings["clips"][0]["ratings"] == {"A": None, "B": None}
+    assert {v["run"] for v in key["clips"][0]["runs"].values()} == {str(tmp_path), str(second)}
+    a, _ = sf.read(out / "clip-001-A.flac")
+    b, _ = sf.read(out / "clip-001-B.flac")
+    assert np.array_equal(a, b) and np.max(np.abs(a)) > 0
+    assert str(second) not in (out / "ratings.json").read_text(encoding="utf-8")
+    with pytest.raises(SystemExit, match="already exists"):
+        evaluate.main(["listen", str(tmp_path / "answers"), str(tmp_path), str(second), "--out", str(out)])
+
+
 # ---------------------------------------------------------------- answers and scores
 def write_answers(folder, name, approved=(True, True)):
     folder.mkdir(exist_ok=True)
@@ -229,6 +339,7 @@ def test_score_counts_only_the_approved_lines(song, tmp_path, capsys):
     evaluate.main(["score", str(tmp_path / "answers"), str(song.parent), "--json", str(tmp_path / "out.json")])
     result = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))[song.stem][0]
     assert result["notes"] == {"made": 4, "right": 4} and result["not_counted"] == 4
+    assert result["lines"] == {"scored": 1, "total": 2}
     assert result["onset_pitch"]["f1"] == pytest.approx(100)
     assert result["kinds"]["correct"] == 4 and result["wrong_octave"] == 0
     assert "WARNING" not in capsys.readouterr().out

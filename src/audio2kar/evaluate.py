@@ -11,6 +11,11 @@ Separate steps, for developing audio2kar; nobody needs them to convert a song:
       Each RUN is a folder with recordings already converted with --guide auto, by one version of audio2kar. Shows
       how each one did, song by song. Only the approved lines count.
 
+  python -m audio2kar.evaluate listen ANSWERS RUN [RUN ...] --out FOLDER
+      Makes blinded excerpts of the same passages from two or more automatic runs, with fixed synthesis and a common
+      gain. Fill ratings.json before opening answer-key.json. The score also reports how many lines and notes were not
+      scored, so difficult passages cannot disappear silently from the average.
+
   python -m audio2kar.evaluate tune ANSWERS RUN
       Chooses the few numbers of the cleaning (cleanup.Rules) with all the songs but one, and measures them in the one
       left out, taking turns. Changes nothing: it shows whether the choice holds for songs it has not seen.
@@ -19,6 +24,7 @@ Separate steps, for developing audio2kar; nobody needs them to convert a song:
 import argparse
 import itertools
 import json
+import random
 import sys
 from collections import Counter
 from pathlib import Path
@@ -26,7 +32,7 @@ from pathlib import Path
 import numpy as np
 
 from audio2kar import metrics
-from audio2kar.common import UserError, clock, kar_name, log, safe_name, work_folder
+from audio2kar.common import UserError, clock, kar_name, load_audio, log, safe_name, work_folder
 
 NEAR = 0.5  # seconds around a line where the notes still belong to it
 FEATURES = ("length", "spread", "voiced", "loudness", "to_attack", "dip", "silence", "vibrato", "sure")
@@ -135,6 +141,10 @@ def score(answer, notes, syllables, guide=None):
     )
     out["doubled"] = metrics.doubled(made, right)
     out["not_counted"] = len(notes) - len(made)
+    out["lines"] = {
+        "scored": sum(line["approved"] for line in answer["lines"]),
+        "total": len(answer["lines"]),
+    }
     out["squeezed_lines"] = metrics.squeezed_lines(syllables)
     if guide:
         out["changes"], out["notes_before"] = guide["changes"], len(guide["before"])
@@ -157,6 +167,8 @@ def show(name, runs):
         return "/".join("-" if d[q] is None else f"{1000 * d[q]:.0f}" for q in ("median", "p90", "p95"))
 
     row("notes made / right", [f"{r['notes']['made']}/{r['notes']['right']}" for r in runs])
+    row("lines scored / total", [f"{r['lines']['scored']}/{r['lines']['total']}" for r in runs])
+    row("notes outside scored lines", [r["not_counted"] for r in runs])
     row("start+pitch   P/R/F1", [three(r["onset_pitch"]) for r in runs])
     row("  up to 0.15 s early or late", [three(r["onset_pitch_loose"]) for r in runs])
     row("start+pitch+end P/R/F1", [three(r["onset_pitch_offset"]) for r in runs])
@@ -212,6 +224,100 @@ def run_score(answers, folders, target):
         target.write_text(json.dumps(results, ensure_ascii=False, indent=1, default=float), encoding="utf-8")
 
 
+# ---------------------------------------------------------------- blind listening
+def run_listen(answers, folders, output, seconds=20.0, clips=3, seed=2026):
+    """Writes paired, blinded excerpts; only the answer key reveals which run made each version."""
+    import soundfile as sf
+
+    from audio2kar import synth
+
+    if len(folders) < 2:
+        raise UserError("Blind listening needs at least two run folders.")
+    if seconds <= 0 or clips <= 0:
+        raise UserError("--seconds and --clips must be positive.")
+    output = Path(output)
+    if output.exists():
+        raise UserError(f"Listening output already exists; choose a new folder: {output}")
+    output.mkdir(parents=True)
+    rng = random.Random(seed)
+    ratings = {
+        "instructions": (
+            "Listen without opening answer-key.json. Rate every option from 1 (unusable) to 5 (natural karaoke guide), "
+            "choose a winner, and list problems such as wrong pitch, choppy notes, wrong rhythm or bad syllable timing."
+        ),
+        "scale": [1, 2, 3, 4, 5],
+        "clips": [],
+    }
+    answer_key = {"seed": seed, "clips": []}
+    serial = 0
+    for answer in read_answers(answers):
+        name = answer["song"]
+        runs = [read_run(folder, name) for folder in folders]
+        results = [score(answer, *run) for run in runs]
+        tables = [{s["start"]: s["f1"] for s in result["sections"]} for result in results]
+        common = set.intersection(*(set(table) for table in tables)) if tables else set()
+        ranked = sorted(common, key=lambda t: (np.mean([table[t] for table in tables]), t))
+        starts = ranked[: (clips + 1) // 2]
+        remaining = [t for t in ranked if t not in starts]
+        rng.shuffle(remaining)
+        starts = sorted(starts + remaining[: clips - len(starts)])
+        if not starts:
+            starts = [0.0]
+        audio = folders[0] / f"{name}.wav"
+        original = load_audio(audio, synth.SR, True)
+        duration = len(original) / synth.SR
+        for start in starts:
+            start = min(float(start), max(0.0, duration - seconds))
+            length = min(float(seconds), duration - start)
+            if length < 1:
+                continue
+            a, b = int(start * synth.SR), int((start + length) * synth.SR)
+            voice = synth.level(original[a:b])
+            versions = []
+            for notes, _, _ in runs:
+                excerpt = [
+                    [max(0.0, n[0] - start), min(length, n[1] - start), n[2], 96]
+                    for n in notes
+                    if n[1] > start and n[0] < start + length
+                ]
+                track = {"name": "Melody", "program": 73, "drums": False, "notes": excerpt}
+                versions.append(voice + 0.35 * synth.render([track], length))
+            peak = max(float(np.max(np.abs(sound))) for sound in versions)
+            gain = min(1.0, 0.95 / max(peak, 1e-9))
+            order = list(range(len(folders)))
+            rng.shuffle(order)
+            serial += 1
+            clip_id = f"clip-{serial:03d}"
+            labels = [chr(ord("A") + i) for i in range(len(folders))]
+            sf.write(output / f"{clip_id}-original.flac", voice * gain, synth.SR)
+            key_runs = {}
+            for label, index in zip(labels, order):
+                filename = f"{clip_id}-{label}.flac"
+                sf.write(output / filename, versions[index] * gain, synth.SR)
+                key_runs[label] = {
+                    "run": str(folders[index]),
+                    "backend": (runs[index][2] or {}).get("backend", "pyin"),
+                }
+            ratings["clips"].append(
+                {
+                    "id": clip_id,
+                    "song": name,
+                    "start": round(start, 2),
+                    "ratings": {label: None for label in labels},
+                    "winner": "",
+                    "problems": {label: [] for label in labels},
+                    "comment": "",
+                }
+            )
+            answer_key["clips"].append({"id": clip_id, "runs": key_runs})
+    if not serial:
+        raise UserError("No audio excerpts could be made from these answers and runs.")
+    (output / "ratings.json").write_text(json.dumps(ratings, ensure_ascii=False, indent=1), encoding="utf-8")
+    (output / "answer-key.json").write_text(json.dumps(answer_key, ensure_ascii=False, indent=1), encoding="utf-8")
+    log(f"\nBlind listening: {serial} paired excerpts in {output}")
+    log("Fill ratings.json before opening answer-key.json. The original excerpt is included only as a reference.")
+
+
 # ---------------------------------------------------------------- the numbers of the cleaning
 GRID = {
     "unsure": (0.0, 0.2, 0.4),
@@ -240,6 +346,8 @@ def run_tune(answers, folder):
         guide = read_run(folder, name)[2]
         if not guide:
             raise UserError(f"{name}: convert it again, to know how its guide was made.")
+        if guide.get("backend", "pyin") != "pyin":
+            raise UserError(f"{name}: cleanup tuning only applies to the pyin backend, not {guide['backend']}.")
         work = folder / "audio2kar-work" / safe_name(name)
         voice = Voice(*measure_pitch(work / "vocals.wav", work))
 
@@ -277,6 +385,13 @@ def main(argv=None):
     s.add_argument("answers", type=Path)
     s.add_argument("runs", type=Path, nargs="+")
     s.add_argument("--json", type=Path)
+    listen_parser = commands.add_parser("listen")
+    listen_parser.add_argument("answers", type=Path)
+    listen_parser.add_argument("runs", type=Path, nargs="+")
+    listen_parser.add_argument("--out", type=Path, required=True)
+    listen_parser.add_argument("--seconds", type=float, default=20.0)
+    listen_parser.add_argument("--clips", type=int, default=3)
+    listen_parser.add_argument("--seed", type=int, default=2026)
     u = commands.add_parser("tune")
     u.add_argument("answers", type=Path)
     u.add_argument("run", type=Path)
@@ -289,6 +404,8 @@ def main(argv=None):
                 teach(a.audio.resolve(), a.melody, a.answers)
         elif a.command == "tune":
             run_tune(a.answers, a.run)
+        elif a.command == "listen":
+            run_listen(a.answers, a.runs, a.out, a.seconds, a.clips, a.seed)
         else:
             run_score(a.answers, a.runs, a.json)
     except UserError as e:
