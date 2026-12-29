@@ -59,6 +59,7 @@ the end.
 | Option | What it does |
 |---|---|
 | `--lyrics FILE` | Uses a lyrics file with another name |
+| `--melody FILE` | Uses the melody of a ready-made `.kar` of the same song (see below) |
 | `--language pt` | Sets the language instead of finding it out |
 | `--model medium` | Bigger Whisper model (`small`, `medium`, `large-v3`): fewer wrong words, slower |
 | `--transpose -2` | Moves the song up or down, in semitones |
@@ -67,6 +68,12 @@ the end.
 
 If it says **"Check these lines"**, the lyrics may not be what is sung there. It is only a suspicion: sometimes the lyrics
 are right and the voice is quiet or slurred.
+
+**Do you have a ready-made `.kar` of the song?** Its melody was written by a person and is much better than the one
+measured in the voice. Save it as `Artist - Title (melody).kar` next to the recording, or give it with `--melody`.
+audio2kar takes only its melody and the times of its words, and fits them to your recording: it finds the key and, line
+by line, where the singer sings. Lines that do not fit keep the automatic notes. It must have a melody track and lyrics
+that match your `.txt`.
 
 ## Check a .kar against the recording
 
@@ -82,8 +89,9 @@ recording and the `.kar`, together or apart, with a list of the suspicious spots
 1. [Demucs](https://github.com/adefossez/demucs) separates the voice from the backing.
 2. [Whisper](https://github.com/SYSTRAN/faster-whisper) hears the words, and
    [MMS_FA](https://docs.pytorch.org/audio/stable/generated/torchaudio.pipelines.MMS_FA.html) finds the exact time of
-   each one.
-3. The pitch of the voice gives the note of each syllable.
+   each one. Lines that end up in an impossible place are looked for again, each in its own stretch of the song.
+3. The pitch of the voice gives the note of each syllable. If there is a ready-made melody, its notes are used instead,
+   with one shift per line, chosen for the whole song at once. The words get the same shift.
 4. [dettato](https://github.com/kobimusic/dettato) transcribes the instruments.
 5. Everything goes into the `.kar`.
 
@@ -96,7 +104,17 @@ uv run ruff check
 ```
 
 The heavy steps live in `src/audio2kar/worker.py`, which runs in its own process and must not import the rest of the
-package. The guide melody is in `src/audio2kar/guide.py`.
+package. The guide melody is in `src/audio2kar/guide.py`, and the fitting of a ready-made one in
+`src/audio2kar/reference.py`.
+
+To measure a guide against the right melody, already in the time of the recording:
+
+```
+uv run python -m audio2kar.metrics made.kar right.kar
+```
+
+It shows precision and recall, errors of start and length, extra, missing, merged and split notes, squeezed lines, and
+the worst 10 seconds, so that a verse in the wrong place cannot hide behind a good average.
 
 ## License
 

@@ -2,10 +2,13 @@
 
 from pathlib import Path
 
+import numpy as np
+
 from audio2kar import backing, guide, lyrics
 from audio2kar.common import AUDIO_SUFFIXES, UserError, artist_and_title, kar_name, log, plain, safe_name, work_folder
 from audio2kar.devices import run_step
 from audio2kar.karfile import write_kar
+from audio2kar.reference import Reference
 
 
 def separate(audio, folder):
@@ -26,6 +29,16 @@ def check_audio(audio):
         raise UserError("Use a WAV, FLAC, MP3 or OGG file.")
 
 
+def find_reference(audio, options):
+    """The ready-made .kar whose melody to use: the one asked for or "Name (melody).kar" next to the recording."""
+    path = Path(options.melody) if options.melody else audio.with_name(audio.stem + " (melody).kar")
+    if path.exists():
+        return path
+    if options.melody:
+        raise UserError(f"Melody file not found: {path}")
+    return None
+
+
 def convert(audio, options):
     """Runs the five steps. The slow ones are kept in the work folder, so fixing the lyrics later is quick."""
     check_audio(audio)
@@ -34,6 +47,7 @@ def convert(audio, options):
         artist = options.artist
     title = options.title or title
     folder = work_folder(audio)
+    ready_made = find_reference(audio, options)
 
     vocals, music = separate(audio, folder)
     heard, language = lyrics.transcribe(vocals, folder, options.language, options.model)
@@ -50,17 +64,38 @@ def convert(audio, options):
         log(f"    Lyrics: {matched:.0%} of the words placed by what was heard.")
         if matched < 0.6:
             log("    WARNING: poor match. Are these the lyrics of this recording, with every chorus written out?")
-    lyrics.align(words, audio, folder)
-    lyrics.tidy_times(words)
+    aligned = lyrics.align(words, audio, folder)
 
     log("3/5 Measuring the note of each syllable...")
     midi, loudness = guide.measure_pitch(vocals, folder)
+    singing = np.isfinite(midi) & (loudness > 0.2 * np.percentile(loudness, 90))
+    lines = lyrics.lines_of_words(words)
+    reasons = lyrics.judge_lines(lines, singing) if aligned else [set() for _ in lines]
+    doubtful = [line for line, r in zip(lines, reasons) if lyrics.rejected(r)]
+    tracks, reference = None, None
+    if ready_made:
+        tracks = None if options.simple else backing.transcribe_instruments(audio, folder)
+        log(f"    Using the melody of: {ready_made.name}")
+        try:
+            trusted = [not lyrics.rejected(r) for r in reasons]
+            reference = Reference(ready_made, words, trusted, midi, loudness, music, tracks)
+            reference.time_words()
+            reasons = [set() if used else r for used, r in zip(reference.used, reasons)]
+        except UserError as e:
+            log(f"    {e} The guide will be the automatic one.")
+    lyrics.repair(words, reasons, singing, audio, folder)
+    lyrics.tidy_times(words)
+    lyrics.warn_doubtful_lines(doubtful, heard)
     for w in words:
         last = w["letters"][-1] if "letters" in w else w["start"] + 0.06 * len(plain(w["text"]))
         w["end"] = guide.end_of_voice(max(w["start"], min(last, w["end"] - 0.05)), w["end"], loudness)
     syllables = guide.make_syllables(words, language, midi, loudness)
-    tracks = None if options.simple else backing.transcribe_instruments(audio, folder)
+    if not ready_made and not options.simple:
+        tracks = backing.transcribe_instruments(audio, folder)
     notes, measured = guide.notes_of_syllables(syllables, midi, loudness, tracks)
+    if reference:
+        notes = reference.guide(notes)
+        reference.report()
     if options.simple:
         log("4/5 Finding the chords...")
     bpm, chords = backing.find_chords(music)

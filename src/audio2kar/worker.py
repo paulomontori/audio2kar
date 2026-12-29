@@ -3,7 +3,7 @@
 This file is run by path, sometimes with the Python of a separate GPU environment where audio2kar itself is not
 installed. So it must not import anything else from the package.
 
-Usage: python -P worker.py separate|instruments|align AUDIO WORK_FOLDER MODE
+Usage: python -P worker.py separate|instruments|align|realign AUDIO WORK_FOLDER MODE
        python -P worker.py probe MODE
 """
 
@@ -86,14 +86,19 @@ def instruments(audio, folder, device):
     write_json(folder / "instruments.json", tracks)
 
 
-def align(audio, folder, device):
-    """Finds each word of known lyrics in the sound of the voice (MMS_FA model)."""
+def load_aligner(folder, device):
     import torch
     import torchaudio
 
     model = torchaudio.pipelines.MMS_FA.get_model(with_star=True).to(device).eval()
-    tokens = torchaudio.pipelines.MMS_FA.get_dict(star="*")
     voice = torch.from_numpy(load_audio(folder / "vocals.wav", 16000, mono=True).astype("float32"))
+    return model, voice
+
+
+def listen(model, voice, device):
+    """How likely each letter is, every 20 ms."""
+    import torch
+
     block, margin, parts = 20 * 16000, 2 * 16000, []
     with torch.inference_mode():
         for a in range(0, len(voice) - 1600, block):  # 20 s blocks, with 2 s of context on each side
@@ -104,7 +109,15 @@ def align(audio, folder, device):
     emission = torch.cat(parts)
     if not torch.isfinite(emission).all():
         raise RuntimeError("the alignment produced invalid values")
-    words = json.loads((folder / "lyrics.json").read_text(encoding="utf-8"))
+    return emission
+
+
+def find_words(emission, words):
+    """For each [text, starts a line]: the confidence and the start of each letter, or None."""
+    import torch
+    import torchaudio
+
+    tokens = torchaudio.pipelines.MMS_FA.get_dict(star="*")
     codes, owner = [], []
     for n, (text, starts_line) in enumerate(words):
         if starts_line:  # the star absorbs whatever is between lines: breathing, choir, ad libs
@@ -122,11 +135,31 @@ def align(audio, folder, device):
     for span, n in zip(torchaudio.functional.merge_tokens(path[0], scores[0].exp()), owner):
         if n >= 0:
             found[n] = (found[n] or []) + [(span.start * 0.02, float(span.score))]
-    # for each word: the confidence and the start of each letter
-    times = [
-        None if not x else [round(float(np.mean([c for _, c in x])), 3), [round(s, 3) for s, _ in x]] for x in found
-    ]
+    return [x and [round(float(np.mean([c for _, c in x])), 3), [round(s, 3) for s, _ in x]] for x in found]
+
+
+def align(audio, folder, device):
+    """Finds each word of known lyrics in the sound of the voice (MMS_FA model)."""
+    model, voice = load_aligner(folder, device)
+    words = json.loads((folder / "lyrics.json").read_text(encoding="utf-8"))
+    times = find_words(listen(model, voice, device), words)
     write_json(folder / "aligned.json", {"lyrics": words, "times": times})
+
+
+def realign(audio, folder, device):
+    """Same as align, but each line is looked for only inside its own window: [start, end, words]."""
+    model, voice = load_aligner(folder, device)
+    windows = json.loads((folder / "windows.json").read_text(encoding="utf-8"))
+    times = []
+    for start, end, words in windows:
+        sound = voice[int(start * 16000) : int(end * 16000)]
+        try:
+            found = find_words(listen(model, sound, device), words)
+        except RuntimeError as e:  # a window too short for its words
+            print(f"    Window at {start:.0f} s: {e}", flush=True)
+            found = [None] * len(words)
+        times.append([x and [x[0], [round(s + start, 3) for s in x[1]]] for x in found])
+    write_json(folder / "realigned.json", {"windows": windows, "times": times})
 
 
 def probe(mode):
@@ -193,7 +226,8 @@ def main(args):
     step, audio, folder, mode = args
     if mode == "cuda32":
         disable_half_precision()
-    {"separate": separate, "instruments": instruments, "align": align}[step](Path(audio), Path(folder), device_of(mode))
+    steps = {"separate": separate, "instruments": instruments, "align": align, "realign": realign}
+    steps[step](Path(audio), Path(folder), device_of(mode))
 
 
 if __name__ == "__main__":

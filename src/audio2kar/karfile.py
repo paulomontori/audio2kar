@@ -84,12 +84,11 @@ def write_kar(path, title, artist, language, bpm, syllables, notes, chords, inst
 
 
 # ---------------------------------------------------------------- reading
-def read_kar(path):
-    """Returns (tracks, syllables): notes as [start, end, pitch, velocity] and syllables as (start, text)."""
+def clock_of(midi):
+    """A function from ticks to seconds, following the tempo changes."""
     import mido
 
-    midi = mido.MidiFile(str(path), charset="cp1252")
-    changes = []  # tempo map, from ticks to seconds
+    changes = []
     for t in midi.tracks:
         tick = 0
         for x in t:
@@ -106,6 +105,25 @@ def read_kar(path):
         t0, s0, v0 = tempo_map[bisect.bisect_right(starts, tick) - 1]
         return s0 + mido.tick2second(tick - t0, midi.ticks_per_beat, v0)
 
+    return seconds
+
+
+def read_beats(path):
+    """When each beat of the file falls, in seconds."""
+    import mido
+
+    midi = mido.MidiFile(str(path), charset="cp1252")
+    seconds = clock_of(midi)
+    length = max(sum(x.time for x in t) for t in midi.tracks)
+    return [seconds(tick) for tick in range(0, length + midi.ticks_per_beat, midi.ticks_per_beat)]
+
+
+def read_kar(path):
+    """Returns (tracks, syllables): notes as [start, end, pitch, velocity] and syllables as (start, text)."""
+    import mido
+
+    midi = mido.MidiFile(str(path), charset="cp1252")
+    seconds = clock_of(midi)
     tracks, lyrics = [], []
     for t in midi.tracks:
         tick, programs, opened, channels, texts = 0, {}, {}, {}, []
