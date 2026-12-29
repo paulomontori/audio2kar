@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Recordings, lyrics and generated files are usually copyrighted: never commit them
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.kar
+*.mid
+audio2kar-work/
+audio2kar-check/
