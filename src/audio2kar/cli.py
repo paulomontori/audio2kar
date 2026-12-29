@@ -29,6 +29,13 @@ def build_parser():
         choices=["auto"],
         help='auto: make the guide only from the voice and the lyrics, even if there is a "NAME (melody).kar"',
     )
+    c.add_argument(
+        "--note-backend",
+        choices=["pyin", "rosvot"],
+        default="pyin",
+        help="experimental note engine; rosvot requires --guide auto and its own GPU environment",
+    )
+    c.add_argument("--output", help="write to this new .kar path instead of replacing the default output")
     c.add_argument("--title")
     c.add_argument("--artist")
     c.add_argument("--language", help="en, pt, es, it... (found automatically if not given)")
@@ -77,8 +84,10 @@ def run_convert(a):
     from audio2kar.convert import convert
 
     songs = collect_songs(a.audio)
-    if len(songs) > 1 and (a.lyrics or a.melody or a.title or a.artist):
-        raise UserError("--lyrics, --melody, --title and --artist only work for one song at a time.")
+    if a.note_backend != "pyin" and a.guide != "auto":
+        raise UserError("--note-backend requires --guide auto.")
+    if len(songs) > 1 and (a.lyrics or a.melody or a.output or a.title or a.artist):
+        raise UserError("--lyrics, --melody, --output, --title and --artist only work for one song at a time.")
     return for_each(songs, lambda s: s.stem, lambda s: convert(s, a))
 
 

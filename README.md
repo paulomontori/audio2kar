@@ -61,6 +61,8 @@ the end.
 | `--lyrics FILE` | Uses a lyrics file with another name |
 | `--melody FILE` | Uses the melody of a ready-made `.kar` of the same song (see below) |
 | `--guide auto` | Makes the guide only from the voice and the lyrics, even if there is a ready-made `.kar` in the folder |
+| `--note-backend rosvot` | Experimental: replaces pyin note candidates with ROSVOT; requires `--guide auto` and its own GPU setup |
+| `--output FILE` | Writes to a new `.kar` path, refusing to overwrite an existing comparison |
 | `--language pt` | Sets the language instead of finding it out |
 | `--model medium` | Bigger Whisper model (`small`, `medium`, `large-v3`): fewer wrong words, slower |
 | `--transpose -2` | Moves the song up or down, in semitones |
@@ -122,6 +124,22 @@ The guide has two modes, and they must not be mixed up:
 - **Ready-made melody (the teacher).** It finishes a song that has a good `.kar`, and makes the answers that the
   automatic guide is measured against. An answer is only as good as its fit to the recording, so it has to be reviewed.
 
+### Comparing note engines (experimental)
+
+The default is still `pyin`. To test note-level transcription instead of only cleaning its output, install
+[ROSVOT](https://github.com/RickyL-2000/ROSVOT) and its checkpoints in a separate environment, following that project's
+instructions. Its published inference runner requires a CUDA GPU; ROCm and Windows compatibility have not been validated
+by audio2kar. Set `AUDIO2KAR_ROSVOT` to the checkout and `AUDIO2KAR_ROSVOT_PYTHON` to that environment's Python, then run:
+
+```
+uv run audio2kar convert --guide auto --note-backend rosvot --output rosvot.kar "new/Artist - Title.wav"
+```
+
+The worker gives ROSVOT only the current `vocals.wav`. `rosvot.json` records hashes of that audio and the newly produced
+MIDI, and a cache is reused only while both match. ROSVOT pitches, onsets and offsets are kept unchanged: the pyin
+`cleanup` is not applied to them. Lyrics, backing, synthesis and the other conversion stages stay the same, so two run
+folders can be compared. This is an experiment adapter, not evidence that ROSVOT is better for Portuguese.
+
 ### Measuring the automatic guide
 
 You need the recordings, their lyrics and a good `.kar` of each. None of them may go into the repository.
@@ -150,8 +168,21 @@ You need the recordings, their lyrics and a good `.kar` of each. None of them ma
    ```
 
 It shows, song by song, precision and recall, errors of start and length, what kind of mistake each note has, the lost
-sections and the worst one, so that a verse in the wrong place cannot hide behind a good average. A guide that used a
-ready-made melody is refused. `audio2kar-work/NAME/guide.json` has what the voice says about each note.
+sections and the worst one, so that a verse in the wrong place cannot hide behind a good average. It also reports lines
+scored versus total and generated notes outside those lines: excluding an uncertain answer must not make its difficult
+passage disappear silently. A guide that used a ready-made melody is refused. `audio2kar-work/NAME/guide.json` has what
+the voice says about each note.
+
+Numbers do not replace listening. Make blinded pairs from the same passages, with the same original recording, fixed
+melody instrument and one common gain for all options:
+
+```
+uv run python -m audio2kar.evaluate listen answers old new --out listening
+```
+
+Fill `ratings.json` (1–5 per option, winner and specific defects) before opening `answer-key.json`. The command selects
+the worst common scored sections first and, when `--clips` allows, random remaining sections with the fixed `--seed`.
+It includes the original excerpt only as a reference. Do not normalize or rename individual candidates before judging them.
 
 The cleaning has four numbers chosen by comparing with answers (`cleanup.Rules`). Before changing them, see whether the
 choice holds for a song it has not seen:

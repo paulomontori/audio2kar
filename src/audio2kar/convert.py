@@ -103,10 +103,41 @@ def fit_reference(path, song, tracks):
     return Reference(path, song.words, trusted, song.midi, song.loudness, song.music, tracks)
 
 
-def save_guide(folder, ready_made, before, after, changes, voice):
+def rosvot_guide(audio, folder, syllables):
+    """Note candidates produced from the current vocals by ROSVOT, with provenance checked before every reuse."""
+    from audio2kar import candidates
+
+    result = folder / "rosvot" / "midi" / "output.mid"
+    saved = folder / "rosvot.json"
+
+    def valid():
+        try:
+            source = json.loads(saved.read_text(encoding="utf-8"))
+            return (
+                source["engine"] == "ROSVOT"
+                and source["audio_sha256"] == candidates.fingerprint(folder / "vocals.wav")
+                and source["midi_sha256"] == candidates.fingerprint(result)
+            )
+        except (OSError, ValueError, KeyError):
+            return False
+
+    if not valid() and not run_step("rosvot", audio, folder):
+        raise UserError(
+            "Could not run ROSVOT. Its official runner needs a CUDA/ROCm GPU and a separate environment; see README."
+        )
+    if not valid():
+        raise UserError("ROSVOT output failed its provenance check; remove the rosvot cache and run it again.")
+    notes, measured, source = candidates.load(result, syllables)
+    provenance = json.loads(saved.read_text(encoding="utf-8"))
+    return notes, measured, provenance | {"midi_sha256": source["sha256"]}
+
+
+def save_guide(folder, ready_made, before, after, changes, voice, backend="pyin", source=None):
     """Keeps what the voice says about each note, to find out later why the guide is right or wrong."""
     data = {
         "melody": ready_made.name if ready_made else None,  # None: made only from the voice and the lyrics
+        "backend": backend,
+        "source": source,
         "changes": changes,
         "before": describe(before, voice),
         "notes": describe(after, voice),
@@ -117,6 +148,15 @@ def save_guide(folder, ready_made, before, after, changes, voice):
 def convert(audio, options):
     """Runs the five steps. The slow ones are kept in the work folder, so fixing the lyrics later is quick."""
     check_audio(audio)
+    requested_output = Path(options.output) if getattr(options, "output", None) else None
+    if requested_output and requested_output.exists():
+        raise UserError(
+            f"Output already exists; choose another file so the comparison cannot overwrite it: {requested_output}"
+        )
+    if requested_output and not requested_output.parent.exists():
+        raise UserError(f"Output folder does not exist: {requested_output.parent}")
+    if getattr(options, "note_backend", "pyin") != "pyin" and options.guide != "auto":
+        raise UserError("--note-backend requires --guide auto, so a ready-made reference cannot be mixed into the run.")
     artist, title = artist_and_title(audio)
     if options.artist is not None:
         artist = options.artist
@@ -151,9 +191,15 @@ def convert(audio, options):
     if not ready_made and not options.simple:
         tracks = backing.transcribe_instruments(audio, folder)
     voice = Voice(midi, loudness)
-    raw, measured = guide.notes_of_syllables(syllables, midi, loudness, tracks)
-    notes, changes = cleanup.clean(raw, voice)
-    save_guide(folder, ready_made if reference else None, raw, notes, changes, voice)
+    note_backend = getattr(options, "note_backend", "pyin")
+    if note_backend == "rosvot":
+        raw, measured, source = rosvot_guide(audio, folder, syllables)
+        notes, changes = [dict(n) for n in raw], {}
+        save_guide(folder, None, raw, notes, changes, voice, backend="rosvot", source=source)
+    else:
+        raw, measured = guide.notes_of_syllables(syllables, midi, loudness, tracks)
+        notes, changes = cleanup.clean(raw, voice)
+        save_guide(folder, ready_made if reference else None, raw, notes, changes, voice)
     if reference:
         notes = reference.guide(notes)
         reference.report()
@@ -167,14 +213,21 @@ def convert(audio, options):
             c["root"] = (c["root"] + options.transpose) % 12
     instruments = backing.arrange(tracks, options.transpose) if tracks else None
     name = safe_name(f"{artist} - {title}" if artist else title) or kar_name(audio)
-    target = audio.parent / f"{name}.kar"
+    target = Path(options.output) if getattr(options, "output", None) else audio.parent / f"{name}.kar"
+    if getattr(options, "output", None) and target.exists():
+        raise UserError(f"Output already exists; choose another file so the comparison cannot overwrite it: {target}")
+    if not target.parent.exists():
+        raise UserError(f"Output folder does not exist: {target.parent}")
     encoding = "utf-8" if options.utf8 else "cp1252"
     write_kar(target, title, artist, song.language, bpm, syllables, notes, chords, instruments, encoding)
 
     log("5/5 Done!")
     log(f"    File: {target}")
     log(f"    {len(words)} words, {len(syllables)} syllables, {len(notes)} notes, {bpm:.0f} BPM.")
-    log(f"    {measured:.0%} of the syllables had their note measured in the voice; the rest copied a neighbour.")
+    if note_backend == "rosvot":
+        log(f"    {measured:.0%} of the syllables have a ROSVOT note; its pitches and times were kept unchanged.")
+    else:
+        log(f"    {measured:.0%} of the syllables had their note measured in the voice; the rest copied a neighbour.")
     if instruments:
         log("    Instruments: " + ", ".join(f"{d['name']} ({len(d['notes'])})" for d in instruments) + ".")
     else:
